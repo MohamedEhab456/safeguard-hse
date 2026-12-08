@@ -1,0 +1,39 @@
+# Environment files & secrets
+.env
+.env.*
+prototype/.env
+prototype/.env.*
+!.env.example
+!prototype/.env.example
+
+# Python environments & caches
+.venv/
+prototype/.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Heavy local videos, CLIP weights & runtime artifacts
+prototype/test_videos/
+weights/
+prototype/weights/
+prototype/runs/
+prototype/police_evidence/
+prototype/Ultralytics/
+prototype/bus.jpg
+
+# Local SQLite databases & generated incident media
+*.db
+*.db-wal
+*.db-shm
+prototype/security_events.db*
+prototype/evidence_crops/*.jpg
+prototype/incident_snapshots/*.jpg
+prototype/memory_refs/*
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db

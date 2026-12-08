@@ -1,0 +1,11 @@
+{
+  "video_source": "demo_hse.mp4",
+  "sim_time": "23:30",
+  "fire_drill": false,
+  "auto_anomaly_detect": true,
+  "weapon_detect_enabled": false,
+  "webcam_agent_enabled": true,
+  "tamper_watchdog_enabled": true,
+  "webhook_url": "",
+  "zones": []
+}

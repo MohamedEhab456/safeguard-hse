@@ -1,0 +1,38 @@
+# Secrets & environment files
+.env
+.env.*
+prototype/.env
+prototype/.env.*
+
+# Virtual environments & caches
+.venv/
+prototype/.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.git/
+
+# Heavy local videos, extra weights & runtime state
+prototype/test_videos/
+weights/
+prototype/weights/
+prototype/runs/
+prototype/police_evidence/
+prototype/Ultralytics/
+prototype/bus.jpg
+*.db
+*.db-wal
+*.db-shm
+prototype/security_events.db*
+prototype/zones_config.json
+prototype/evidence_crops/*.jpg
+prototype/incident_snapshots/*.jpg
+prototype/memory_refs/*
+
+# Logs & OS junk
+*.log
+*.md
+.DS_Store
+Thumbs.db
