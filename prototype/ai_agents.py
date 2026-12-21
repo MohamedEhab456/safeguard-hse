@@ -17,7 +17,8 @@ except Exception:
     types = None
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-load_dotenv(os.path.join(BASE_DIR, ".env"))
+load_dotenv(os.path.join(BASE_DIR, ".env"), override=False)
+load_dotenv(os.path.join(os.path.dirname(BASE_DIR), ".env"), override=False)
 
 GEMINI_MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest"]
 VIDEO_GEMINI_MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest"]
@@ -84,40 +85,90 @@ def get_ai_runtime_status() -> dict:
 
 
 class GeminiFailoverManager:
-    """Thread-safe multi-key and multi-model failover manager with per-(key, model) cooldown."""
+    """Thread-safe multi-key and multi-model round-robin failover manager with per-(key, model) cooldown."""
 
-    def __init__(self, cooldown_sec: float = 60.0):
+    def __init__(self, cooldown_sec: float = 20.0, daily_cooldown_sec: float = 120.0, min_key_interval_sec: float = 0.6):
         self.cooldown_sec = float(cooldown_sec)
+        self.daily_cooldown_sec = float(daily_cooldown_sec)
+        self.min_key_interval_sec = float(min_key_interval_sec)
         self._lock = threading.Lock()
         self._keys: List[str] = []
+        self._source_vars_detected: List[str] = []
         self._clients: dict = {}
         self._cooldown_until: dict = {}
+        self._last_call_ts_by_key: dict = {}
         self._unavailable_pairs: set = set()
         self._invalid_keys: set = set()
         self._active_key_idx: int = 0
         self.reload_keys()
 
     def reload_keys(self) -> int:
-        raw_list = os.getenv("GEMINI_API_KEYS", "").strip()
         parsed: List[str] = []
+        sources_found: List[str] = []
+
+        def _add_key(raw_tok: str) -> bool:
+            k = (raw_tok or "").strip().strip('"').strip("'").strip()
+            if k and k not in parsed:
+                parsed.append(k)
+                return True
+            return False
+
+        raw_list = os.getenv("GEMINI_API_KEYS", "").strip()
         if raw_list:
-            for tok in raw_list.split(","):
-                k = tok.strip().strip('"').strip("'").strip()
-                if k and k not in parsed:
-                    parsed.append(k)
-        single = os.getenv("GEMINI_API_KEY", "").strip().strip('"').strip("'").strip()
-        if not parsed and single:
-            parsed.append(single)
+            added_any = False
+            for tok in re.split(r"[,;\r\n]+", raw_list):
+                if _add_key(tok):
+                    added_any = True
+            if added_any:
+                sources_found.append("GEMINI_API_KEYS")
+
+        for i in range(1, 11):
+            env_name = f"GEMINI_API_KEY_{i}"
+            val = os.getenv(env_name, "").strip()
+            if val:
+                if _add_key(val) or env_name not in sources_found:
+                    sources_found.append(env_name)
+
+        single = os.getenv("GEMINI_API_KEY", "").strip()
+        if single:
+            _add_key(single)
+            sources_found.append("GEMINI_API_KEY")
 
         with self._lock:
+            self._source_vars_detected = sources_found
             if parsed != self._keys:
                 self._keys = parsed
                 self._clients = {}
                 self._cooldown_until = {}
+                self._last_call_ts_by_key = {}
                 self._unavailable_pairs = set()
                 self._invalid_keys = set()
                 self._active_key_idx = 0
             return len(self._keys)
+
+    def get_diagnostics(self) -> dict:
+        now = time.monotonic()
+        with self._lock:
+            active_cooldowns = sum(1 for until in self._cooldown_until.values() if now < until)
+            masked_keys = [
+                {
+                    "index": i + 1,
+                    "masked": (f"****{k[-4:]}" if len(k) >= 4 else "****"),
+                    "length": len(k),
+                    "invalid": (i in self._invalid_keys),
+                }
+                for i, k in enumerate(self._keys)
+            ]
+            return {
+                "active_keys_count": len(self._keys),
+                "all_unique": (len(self._keys) == len(set(self._keys))),
+                "masked_keys": masked_keys,
+                "models": list(GEMINI_MODELS),
+                "source_vars_detected": list(self._source_vars_detected),
+                "cooldown_pairs_count": active_cooldowns,
+                "unavailable_pairs_count": len(self._unavailable_pairs),
+                "active_key_next_index": ((self._active_key_idx + 1) if self._keys else 0),
+            }
 
     def has_keys(self) -> bool:
         with self._lock:
@@ -219,6 +270,7 @@ class GeminiFailoverManager:
     def _get_candidates(self, model_list: List[str], timeout_ms: int = 20000) -> list:
         now = time.monotonic()
         candidates = []
+        cooldown_candidates = []
         with self._lock:
             n = len(self._keys)
             if n == 0:
@@ -235,16 +287,23 @@ class GeminiFailoverManager:
                     pair = (key_idx, model_name)
                     if pair in self._unavailable_pairs:
                         continue
-                    if now < self._cooldown_until.get(pair, 0.0):
-                        continue
                     client = self._get_client_locked(key_idx, timeout_ms=timeout_ms)
-                    if client is not None:
+                    if client is None:
+                        continue
+                    until_ts = self._cooldown_until.get(pair, 0.0)
+                    if now < until_ts:
+                        cooldown_candidates.append((until_ts, key_idx, model_name, client))
+                    else:
                         candidates.append((key_idx, model_name, client))
+            if not candidates and cooldown_candidates:
+                cooldown_candidates.sort(key=lambda item: item[0])
+                candidates = [(k, m, c) for _, k, m, c in cooldown_candidates]
         return candidates
 
     def _mark_success(self, key_idx: int, model_name: str, agent_name: str):
         with self._lock:
-            self._active_key_idx = key_idx
+            n = max(1, len(self._keys))
+            self._active_key_idx = (key_idx + 1) % n
             self._cooldown_until.pop((key_idx, model_name), None)
             total_k = len(self._keys)
         with _AI_STATUS_LOCK:
@@ -255,15 +314,23 @@ class GeminiFailoverManager:
             LAST_AI_STATUS["last_error"] = ""
             LAST_AI_STATUS["last_agent"] = agent_name
 
-    def _mark_failure(self, key_idx: int, model_name: str, err_kind: str):
+    def _mark_failure(self, key_idx: int, model_name: str, err_kind: str, raw_err: str = "") -> float:
         with self._lock:
             pair = (key_idx, model_name)
+            applied_cd = 0.0
             if err_kind == "quota_or_busy":
-                self._cooldown_until[pair] = time.monotonic() + self.cooldown_sec
+                low_e = str(raw_err or "").lower()
+                is_daily = any(
+                    tok in low_e
+                    for tok in ("per day", "daily", "requestsperday", "limit: 0")
+                )
+                applied_cd = self.daily_cooldown_sec if is_daily else self.cooldown_sec
+                self._cooldown_until[pair] = time.monotonic() + applied_cd
             elif err_kind == "not_found":
                 self._unavailable_pairs.add(pair)
             elif err_kind == "invalid_key":
                 self._invalid_keys.add(key_idx)
+            return applied_cd
 
     def generate_with_failover(
         self,
@@ -295,6 +362,16 @@ class GeminiFailoverManager:
                 continue
             tried_pairs.add(pair)
             try:
+                sleep_needed = 0.0
+                with self._lock:
+                    prev_ts = self._last_call_ts_by_key.get(key_idx)
+                    now_ts = time.monotonic()
+                    if prev_ts is not None and (now_ts - prev_ts) < self.min_key_interval_sec:
+                        sleep_needed = self.min_key_interval_sec - (now_ts - prev_ts)
+                if sleep_needed > 0.0:
+                    time.sleep(sleep_needed)
+                with self._lock:
+                    self._last_call_ts_by_key[key_idx] = time.monotonic()
                 payload = contents_builder(key_idx, client) if contents_builder is not None else contents
                 resp = client.models.generate_content(
                     model=model_name,
@@ -311,11 +388,11 @@ class GeminiFailoverManager:
                 err_kind = self.classify_error(safe_raw)
                 if err_kind == "quota_or_busy":
                     saw_quota = True
-                self._mark_failure(key_idx, model_name, err_kind)
+                applied_cd = self._mark_failure(key_idx, model_name, err_kind, raw_err=safe_raw)
                 err_line = safe_raw.splitlines()[0][:160] if safe_raw else ""
                 last_err_str = f"{type(e).__name__}: {err_line}"
                 action_note = (
-                    f"cooldown {int(self.cooldown_sec)}s"
+                    f"cooldown {int(applied_cd)}s"
                     if err_kind == "quota_or_busy"
                     else ("model excluded (404)" if err_kind == "not_found" else "failing over")
                 )
@@ -332,7 +409,11 @@ class GeminiFailoverManager:
         raise RuntimeError("No available Gemini key/model pair succeeded.")
 
 
-GEMINI_FAILOVER_MANAGER = GeminiFailoverManager(cooldown_sec=60.0)
+GEMINI_FAILOVER_MANAGER = GeminiFailoverManager(cooldown_sec=20.0, daily_cooldown_sec=120.0, min_key_interval_sec=0.6)
+
+
+def get_gemini_keys_diagnostics() -> dict:
+    return GEMINI_FAILOVER_MANAGER.get_diagnostics()
 
 
 def classify_escalation_tier(
@@ -682,7 +763,8 @@ def extract_rules_from_pdf(pdf_bytes: bytes) -> dict:
             if is_quota
             else f"تعذر استخراج القواعد من ملف PDF: {type(e).__name__}"
         )
-        print(f"[PDF Policy Importer Error] {type(e).__name__}: {raw_err.splitlines()[0][:180]}")
+        safe_raw_err = GEMINI_FAILOVER_MANAGER.sanitize_error(raw_err)
+        print(f"[PDF Policy Importer Error] {type(e).__name__}: {safe_raw_err.splitlines()[0][:180]}")
         return {
             "ok": False,
             "quota_exhausted": is_quota,

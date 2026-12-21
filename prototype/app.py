@@ -36,6 +36,7 @@ from ai_agents import (
     extract_rules_from_pdf,
     classify_escalation_tier,
     get_ai_runtime_status,
+    get_gemini_keys_diagnostics,
     reset_ai_runtime_status,
     start_telegram_bot_polling,
     get_telegram_bot_status,
@@ -3549,7 +3550,7 @@ def run_video_analysis(video_filename=None):
             finally:
                 cap.release()
 
-        MAX_VISION_CALLS = 10
+        MAX_VISION_CALLS = max(1, int(os.getenv("MAX_VISION_CALLS", "6")))
         vision_calls = 0
         verified_snaps = set()
         pre_vision_dedup = {"by_group": {}, "by_track": {}}
@@ -5788,6 +5789,10 @@ def get_events(color: str = Query(None), breach_only: bool = Query(False)):
         "events": events,
         "config": load_zones_config()
     })
+
+@app.get("/api/ai/keys_status")
+def get_ai_keys_status():
+    return JSONResponse(get_gemini_keys_diagnostics())
 
 @app.get("/api/memory")
 def list_memory_rules():
@@ -10424,7 +10429,9 @@ if __name__ == "__main__":
         port = 8000
     print("\n" + "="*65)
     print("UNIVERSAL HYBRID ENGINE READY!")
-    print(f"GeminiFailoverManager Active: {get_ai_runtime_status().get('active_keys_count', 0)} unique API keys loaded")
+    _kd = get_gemini_keys_diagnostics()
+    _kmasks = ", ".join(item["masked"] for item in _kd.get("masked_keys", []))
+    print(f"GeminiFailoverManager Active: {_kd.get('active_keys_count', 0)} unique API keys loaded ({_kmasks}) | models={_kd.get('models', [])}")
     print(f"Open http://{host}:{port} and press Ctrl+F5")
     print("="*65 + "\n")
     try:
